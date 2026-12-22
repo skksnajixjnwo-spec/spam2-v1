@@ -1,0 +1,300 @@
+import os, secrets
+from datetime import datetime, timezone
+from functools import wraps
+from flask import Flask, render_template, request, redirect, url_for, flash, abort
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+from flask_wtf.csrf import CSRFProtect
+from werkzeug.security import generate_password_hash, check_password_hash
+from dotenv import load_dotenv
+from cryptography.fernet import Fernet
+
+load_dotenv()
+app = Flask(__name__)
+app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "dev-only-change-me")
+db_url = os.getenv("DATABASE_URL", "sqlite:///threads_auto_pro_dev.db")
+if db_url.startswith("postgres://"):
+    db_url = db_url.replace("postgres://", "postgresql+psycopg://", 1)
+elif db_url.startswith("postgresql://") and "+psycopg" not in db_url:
+    db_url = db_url.replace("postgresql://", "postgresql+psycopg://", 1)
+app.config.update(SQLALCHEMY_DATABASE_URI=db_url, SQLALCHEMY_TRACK_MODIFICATIONS=False)
+db = SQLAlchemy(app)
+login_manager = LoginManager(app)
+login_manager.login_view = "login"
+csrf = CSRFProtect(app)
+
+def now():
+    return datetime.now(timezone.utc)
+
+def encrypt_token(token):
+    key = os.getenv("APP_ENCRYPTION_KEY", "")
+    if not key:
+        raise RuntimeError("APP_ENCRYPTION_KEY chưa được cấu hình.")
+    return Fernet(key.encode()).encrypt(token.encode()).decode()
+
+def owner_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not current_user.is_authenticated or current_user.role != "owner":
+            abort(403)
+        return fn(*args, **kwargs)
+    return wrapper
+
+class User(UserMixin, db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    role = db.Column(db.String(20), default="admin", nullable=False)
+    active = db.Column(db.Boolean, default=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=now)
+    def set_password(self, p): self.password_hash = generate_password_hash(p)
+    def check_password(self, p): return check_password_hash(self.password_hash, p)
+
+class ThreadsAccount(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    label = db.Column(db.String(120), nullable=False)
+    username = db.Column(db.String(120), default="")
+    encrypted_token = db.Column(db.Text, default="")
+    threads_user_id = db.Column(db.String(100), default="")
+    status = db.Column(db.String(30), default="needs_connection")
+    priority = db.Column(db.Integer, default=100)
+    last_error = db.Column(db.Text, default="")
+    created_at = db.Column(db.DateTime(timezone=True), default=now)
+
+class Settings(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    auto_enabled = db.Column(db.Boolean, default=False)
+    keyword_source_enabled = db.Column(db.Boolean, default=True)
+    connected_source_enabled = db.Column(db.Boolean, default=True)
+    continuous_enabled = db.Column(db.Boolean, default=True)
+    scan_interval_seconds = db.Column(db.Integer, default=600)
+    max_tasks_per_scan = db.Column(db.Integer, default=5)
+    max_retries = db.Column(db.Integer, default=3)
+    max_daily_comments = db.Column(db.Integer, default=1000)
+    quiet_hours_enabled = db.Column(db.Boolean, default=False)
+    quiet_start = db.Column(db.String(5), default="23:00")
+    quiet_end = db.Column(db.String(5), default="07:00")
+    require_approval = db.Column(db.Boolean, default=True)
+    updated_at = db.Column(db.DateTime(timezone=True), default=now, onupdate=now)
+
+class Keyword(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    phrase = db.Column(db.String(200), nullable=False)
+    enabled = db.Column(db.Boolean, default=True)
+
+class CommentTemplate(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(120), nullable=False)
+    body = db.Column(db.Text, nullable=False)
+    topic = db.Column(db.String(120), default="")
+    enabled = db.Column(db.Boolean, default=True)
+    approved = db.Column(db.Boolean, default=False)
+    created_by = db.Column(db.Integer, db.ForeignKey("user.id"))
+    created_at = db.Column(db.DateTime(timezone=True), default=now)
+
+class Task(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    source = db.Column(db.String(30), default="keyword")
+    target_id = db.Column(db.String(160), nullable=False)
+    target_url = db.Column(db.String(500), default="")
+    target_text = db.Column(db.Text, default="")
+    content = db.Column(db.Text, nullable=False)
+    status = db.Column(db.String(30), default="needs_approval")
+    account_id = db.Column(db.Integer, db.ForeignKey("threads_account.id"))
+    attempts = db.Column(db.Integer, default=0)
+    task_type = db.Column(db.String(20), default="comment", nullable=False)
+    sent_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    last_error = db.Column(db.Text, default="")
+    created_at = db.Column(db.DateTime(timezone=True), default=now)
+    updated_at = db.Column(db.DateTime(timezone=True), default=now, onupdate=now)
+
+class EventLog(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    level = db.Column(db.String(20), default="info")
+    event = db.Column(db.String(160), nullable=False)
+    details = db.Column(db.Text, default="")
+    account_id = db.Column(db.Integer, db.ForeignKey("threads_account.id"))
+    task_id = db.Column(db.Integer, db.ForeignKey("task.id"))
+    created_at = db.Column(db.DateTime(timezone=True), default=now)
+
+@login_manager.user_loader
+def load_user(user_id):
+    return db.session.get(User, int(user_id))
+
+def log_event(event, details="", level="info", account_id=None, task_id=None):
+    db.session.add(EventLog(event=event, details=details, level=level, account_id=account_id, task_id=task_id))
+
+def get_settings():
+    s = Settings.query.first()
+    if not s:
+        s = Settings()
+        db.session.add(s); db.session.commit()
+    return s
+
+@app.context_processor
+def inject_counts():
+    return {"pending_count": Task.query.filter_by(status="needs_approval").count() if db.engine else 0}
+
+@app.route("/")
+@login_required
+def dashboard():
+    return render_template("dashboard.html",
+        accounts=ThreadsAccount.query.order_by(ThreadsAccount.priority).all(),
+        tasks=Task.query.order_by(Task.created_at.desc()).limit(12).all(),
+        logs=EventLog.query.order_by(EventLog.created_at.desc()).limit(12).all(),
+        settings=get_settings())
+
+@app.route("/login", methods=["GET","POST"])
+def login():
+    if request.method == "POST":
+        user = User.query.filter_by(username=request.form.get("username","").strip()).first()
+        if user and user.active and user.check_password(request.form.get("password","")):
+            login_user(user); return redirect(url_for("dashboard"))
+        flash("Tên đăng nhập hoặc mật khẩu không đúng.", "error")
+    return render_template("login.html")
+
+@app.post("/logout")
+@login_required
+def logout():
+    logout_user(); return redirect(url_for("login"))
+
+@app.route("/accounts", methods=["GET","POST"])
+@login_required
+def accounts():
+    if request.method == "POST":
+        label = request.form.get("label","").strip()
+        if label:
+            a = ThreadsAccount(label=label, username=request.form.get("username","").strip(),
+                               status="needs_connection", priority=int(request.form.get("priority") or 100))
+            db.session.add(a); log_event("Đã thêm tài khoản", label); db.session.commit()
+            flash("Đã thêm hồ sơ tài khoản. Hãy kết nối OAuth chính thức trước khi sử dụng.", "success")
+        return redirect(url_for("accounts"))
+    return render_template("accounts.html", accounts=ThreadsAccount.query.order_by(ThreadsAccount.priority).all())
+
+@app.post("/accounts/<int:account_id>/pause")
+@login_required
+def pause_account(account_id):
+    a = db.get_or_404(ThreadsAccount, account_id)
+    a.status = "paused"; log_event("Tạm dừng tài khoản", a.label, "warning", a.id); db.session.commit()
+    flash("Đã tạm dừng tài khoản.", "success"); return redirect(url_for("accounts"))
+
+@app.route("/settings", methods=["GET","POST"])
+@login_required
+def settings():
+    s = get_settings()
+    if request.method == "POST":
+        s.auto_enabled = bool(request.form.get("auto_enabled"))
+        s.keyword_source_enabled = bool(request.form.get("keyword_source_enabled"))
+        s.connected_source_enabled = bool(request.form.get("connected_source_enabled"))
+        s.continuous_enabled = bool(request.form.get("continuous_enabled"))
+        s.scan_interval_seconds = 600  # fixed requested 10-minute queue scan
+        s.max_tasks_per_scan = max(1, min(50, int(request.form.get("max_tasks_per_scan") or 5)))
+        s.max_retries = max(1, min(5, int(request.form.get("max_retries") or 3)))
+        # 1,000 is a configurable hard ceiling, not a target or a promise of delivery.
+        s.max_daily_comments = max(1, min(1000, int(request.form.get("max_daily_comments") or 1000)))
+        s.require_approval = True
+        db.session.commit()
+        log_event("Cập nhật cài đặt tự động", "Đã lưu cấu hình Admin"); db.session.commit()
+        flash("Đã lưu cài đặt. Nội dung vẫn cần duyệt trước khi gửi.", "success")
+        return redirect(url_for("settings"))
+    return render_template("settings.html", s=s)
+
+@app.route("/content", methods=["GET","POST"])
+@login_required
+def content():
+    if request.method == "POST":
+        phrase = request.form.get("phrase","").strip()
+        if phrase:
+            db.session.add(Keyword(phrase=phrase)); db.session.commit()
+            flash("Đã thêm từ khóa.", "success")
+        return redirect(url_for("content"))
+    return render_template("content.html", keywords=Keyword.query.order_by(Keyword.id.desc()).all(),
+                           templates=CommentTemplate.query.order_by(CommentTemplate.id.desc()).all())
+
+@app.post("/content/template")
+@login_required
+def add_template():
+    title=request.form.get("title","").strip(); body=request.form.get("body","").strip()
+    if title and body:
+        db.session.add(CommentTemplate(title=title, body=body, topic=request.form.get("topic",""),
+                                       created_by=current_user.id, approved=False))
+        db.session.commit(); flash("Đã lưu mẫu ở trạng thái chờ duyệt.", "success")
+    return redirect(url_for("content"))
+
+@app.route("/review")
+@login_required
+def review():
+    return render_template("review.html", tasks=Task.query.filter_by(status="needs_approval").order_by(Task.created_at.desc()).all(),
+                           templates=CommentTemplate.query.filter_by(approved=False).all())
+
+@app.post("/review/task/<int:task_id>/<action>")
+@login_required
+def review_task(task_id, action):
+    t=db.get_or_404(Task,task_id)
+    if action == "approve":
+        t.status="approved"; log_event("Duyệt tác vụ", f"Task #{t.id}", task_id=t.id)
+    elif action == "reject":
+        t.status="rejected"; log_event("Từ chối tác vụ", f"Task #{t.id}", "warning", task_id=t.id)
+    db.session.commit(); return redirect(url_for("review"))
+
+@app.post("/review/template/<int:template_id>/<action>")
+@login_required
+def review_template(template_id, action):
+    t=db.get_or_404(CommentTemplate,template_id)
+    t.approved = action == "approve"
+    db.session.commit(); return redirect(url_for("review"))
+
+@app.route("/admins", methods=["GET","POST"])
+@login_required
+@owner_required
+def admins():
+    if request.method == "POST":
+        username=request.form.get("username","").strip()
+        password=request.form.get("password","")
+        if username and len(password) >= 12 and not User.query.filter_by(username=username).first():
+            u=User(username=username, role="admin"); u.set_password(password); db.session.add(u); db.session.commit()
+            flash("Đã tạo Admin.", "success")
+        else:
+            flash("Tên đăng nhập phải mới và mật khẩu tối thiểu 12 ký tự.", "error")
+        return redirect(url_for("admins"))
+    return render_template("admins.html", users=User.query.order_by(User.id).all())
+
+@app.route("/logs")
+@login_required
+def logs():
+    return render_template("logs.html", logs=EventLog.query.order_by(EventLog.created_at.desc()).limit(200).all())
+
+@app.get("/health")
+def health():
+    return {"status":"ok","service":"threads-auto-pro-v1"}
+
+def bootstrap():
+    db.create_all()
+    # Lightweight forward-compatible migration for databases created by earlier MVP ZIPs.
+    from sqlalchemy import inspect, text
+    inspector = inspect(db.engine)
+    settings_cols = {c["name"] for c in inspector.get_columns("settings")}
+    if "max_daily_comments" not in settings_cols:
+        with db.engine.begin() as conn:
+            conn.execute(text("ALTER TABLE settings ADD COLUMN max_daily_comments INTEGER NOT NULL DEFAULT 1000"))
+    task_cols = {c["name"] for c in inspector.get_columns("task")}
+    with db.engine.begin() as conn:
+        if "task_type" not in task_cols:
+            conn.execute(text("ALTER TABLE task ADD COLUMN task_type VARCHAR(20) NOT NULL DEFAULT 'comment'"))
+        if "sent_at" not in task_cols:
+            conn.execute(text("ALTER TABLE task ADD COLUMN sent_at TIMESTAMP NULL"))
+    if not User.query.filter_by(role="owner").first():
+        username=os.getenv("OWNER_USERNAME","owner")
+        password=os.getenv("OWNER_PASSWORD","")
+        if len(password) >= 12:
+            u=User(username=username, role="owner"); u.set_password(password); db.session.add(u)
+        else:
+            print("WARNING: Set OWNER_PASSWORD to at least 12 characters before first production boot.")
+    get_settings()
+    db.session.commit()
+
+with app.app_context():
+    bootstrap()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT",5000)), debug=False)

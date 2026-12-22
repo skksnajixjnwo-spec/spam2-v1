@@ -1,0 +1,63 @@
+databases:
+  - name: threads-auto-pro-db
+    plan: basic-256mb
+    databaseName: threads_auto_pro
+    user: threads_auto_pro
+
+services:
+  - type: web
+    name: threads-auto-pro-web
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn -w 2 -b 0.0.0.0:$PORT app:app
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: threads-auto-pro-db
+          property: connectionString
+      - key: SECRET_KEY
+        generateValue: true
+      - key: APP_ENCRYPTION_KEY
+        sync: false
+      - key: OWNER_USERNAME
+        value: owner
+      - key: OWNER_PASSWORD
+        sync: false
+      - key: META_APP_ID
+        sync: false
+      - key: META_APP_SECRET
+        sync: false
+      - key: META_REDIRECT_URI
+        sync: false
+      - key: META_GRAPH_VERSION
+        value: v1.0
+      - key: WORKER_INTERVAL_SECONDS
+        value: "600"
+
+  - type: worker
+    name: threads-auto-pro-worker
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python worker.py
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: threads-auto-pro-db
+          property: connectionString
+      - key: SECRET_KEY
+        fromService:
+          type: web
+          name: threads-auto-pro-web
+          envVarKey: SECRET_KEY
+      - key: APP_ENCRYPTION_KEY
+        sync: false
+      - key: META_APP_ID
+        sync: false
+      - key: META_APP_SECRET
+        sync: false
+      - key: META_GRAPH_VERSION
+        value: v1.0
+      - key: WORKER_INTERVAL_SECONDS
+        value: "600"
