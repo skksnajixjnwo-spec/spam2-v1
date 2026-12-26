@@ -194,10 +194,10 @@ def settings():
         s.max_retries = max(1, min(5, int(request.form.get("max_retries") or 3)))
         # 1,000 is a configurable hard ceiling, not a target or a promise of delivery.
         s.max_daily_comments = max(1, min(1000, int(request.form.get("max_daily_comments") or 1000)))
-        s.require_approval = True
+        s.require_approval = not bool(request.form.get("auto_approve"))
         db.session.commit()
         log_event("Cập nhật cài đặt tự động", "Đã lưu cấu hình Admin"); db.session.commit()
-        flash("Đã lưu cài đặt. Nội dung vẫn cần duyệt trước khi gửi.", "success")
+        flash("Đã lưu cài đặt. " + ("Nội dung mới sẽ tự duyệt theo cấu hình." if not s.require_approval else "Nội dung cần Admin duyệt trước khi vào hàng đợi."), "success")
         return redirect(url_for("settings"))
     return render_template("settings.html", s=s)
 
@@ -219,7 +219,7 @@ def add_template():
     title=request.form.get("title","").strip(); body=request.form.get("body","").strip()
     if title and body:
         db.session.add(CommentTemplate(title=title, body=body, topic=request.form.get("topic",""),
-                                       created_by=current_user.id, approved=False))
+                                       created_by=current_user.id, approved=not get_settings().require_approval))
         db.session.commit(); flash("Đã lưu mẫu ở trạng thái chờ duyệt.", "success")
     return redirect(url_for("content"))
 
