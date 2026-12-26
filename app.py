@@ -1,4 +1,4 @@
-import os, secrets
+import os, secrets, hmac, hashlib
 from datetime import datetime, timezone
 from functools import wraps
 from flask import Flask, render_template, request, redirect, url_for, flash, abort, session
@@ -13,7 +13,7 @@ import requests
 load_dotenv()
 app = Flask(__name__)
 app.config.update(
-    SECRET_KEY=os.getenv("SECRET_KEY", "dev-only-change-me"),
+    SECRET_KEY=os.getenv("SECRET_KEY") or hmac.new(os.getenv("APP_ENCRYPTION_KEY", "").encode(), b"threads-auto-pro-session", hashlib.sha256).hexdigest(),
     SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE", "true").lower() == "true",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
@@ -37,6 +37,17 @@ def encrypt_token(token):
     if not key:
         raise RuntimeError("APP_ENCRYPTION_KEY chưa được cấu hình.")
     return Fernet(key.encode()).encrypt(token.encode()).decode()
+
+def decrypt_token(token):
+    key = os.getenv("APP_ENCRYPTION_KEY", "")
+    if not key or not token:
+        raise RuntimeError("Không có khóa mã hóa hoặc token để giải mã.")
+    return Fernet(key.encode()).decrypt(token.encode()).decode()
+
+def graph_url(path):
+    base = os.getenv("META_GRAPH_BASE", "https://graph.threads.net").rstrip("/")
+    version = os.getenv("META_GRAPH_VERSION", "v1.0").strip("/")
+    return f"{base}/{version}/{path.lstrip('/')}"
 
 def owner_required(fn):
     @wraps(fn)
@@ -185,8 +196,8 @@ def connect_threads_account(account_id):
     account = db.get_or_404(ThreadsAccount, account_id)
     app_id = os.getenv("META_APP_ID", "").strip()
     redirect_uri = os.getenv("META_REDIRECT_URI", "https://spam2-v1.onrender.com/auth/meta/callback").strip()
-    if not app_id:
-        flash("Thiếu META_APP_ID trong Environment của Render.", "error")
+    if not app_id or not os.getenv("META_APP_SECRET", "").strip():
+        flash("Thiếu META_APP_ID hoặc META_APP_SECRET trong Environment của Render.", "error")
         return redirect(url_for("accounts"))
     state = secrets.token_urlsafe(32)
     session["threads_oauth_state"] = state
@@ -199,7 +210,6 @@ def connect_threads_account(account_id):
 
 
 @app.get("/auth/meta/callback")
-@login_required
 def meta_oauth_callback():
     error = request.args.get("error_description") or request.args.get("error")
     if error:
@@ -238,7 +248,7 @@ def meta_oauth_callback():
         access_token = long_data.get("access_token")
         if not access_token:
             raise RuntimeError("Meta không trả về long-lived access token.")
-        profile_response = requests.get("https://graph.threads.net/v1.0/me",
+        profile_response = requests.get(graph_url("me"),
             params={"fields": "id,username", "access_token": access_token}, timeout=20)
         profile_response.raise_for_status()
         profile = profile_response.json()
@@ -257,10 +267,76 @@ def meta_oauth_callback():
         account = db.session.get(ThreadsAccount, account_id)
         if account:
             account.status = "connection_error"
-            account.last_error = str(exc)[:500]
+            account.last_error = "Meta từ chối kết nối hoặc cấu hình OAuth chưa đúng. Hãy kiểm tra quyền ứng dụng và Redirect URI."
             db.session.commit()
         app.logger.exception("Threads OAuth callback failed")
         flash("Kết nối Threads chưa thành công. Kiểm tra quyền, Redirect URI và cấu hình Meta trên Render.", "error")
+    return redirect(url_for("accounts") if current_user.is_authenticated else url_for("login"))
+
+@app.post("/accounts/<int:account_id>/check")
+@login_required
+def check_threads_account(account_id):
+    account = db.get_or_404(ThreadsAccount, account_id)
+    if not account.encrypted_token:
+        flash("Tài khoản chưa có token OAuth.", "error")
+        return redirect(url_for("accounts"))
+    try:
+        token = decrypt_token(account.encrypted_token)
+        response = requests.get(graph_url("me"), params={
+            "fields": "id,username", "access_token": token
+        }, timeout=20)
+        response.raise_for_status()
+        profile = response.json()
+        account.threads_user_id = str(profile.get("id") or account.threads_user_id)
+        account.username = profile.get("username") or account.username
+        account.status = "connected"
+        account.last_error = ""
+        log_event("Kiểm tra Threads thành công", account.username or account.label, account_id=account.id)
+        db.session.commit()
+        flash("Kết nối Threads vẫn hoạt động.", "success")
+    except Exception:
+        db.session.rollback()
+        account = db.session.get(ThreadsAccount, account_id)
+        account.last_error = "Không xác minh được token với Meta. Có thể token hết hạn hoặc quyền đã bị thu hồi."
+        log_event("Kiểm tra Threads thất bại", account.last_error, "warning", account_id=account.id)
+        db.session.commit()
+        flash(account.last_error, "error")
+    return redirect(url_for("accounts"))
+
+
+@app.post("/accounts/<int:account_id>/refresh")
+@login_required
+def refresh_threads_account(account_id):
+    account = db.get_or_404(ThreadsAccount, account_id)
+    if not account.encrypted_token:
+        flash("Tài khoản chưa có token OAuth.", "error")
+        return redirect(url_for("accounts"))
+    try:
+        token = decrypt_token(account.encrypted_token)
+        response = requests.get(
+            os.getenv("META_GRAPH_BASE", "https://graph.threads.net").rstrip("/") + "/refresh_access_token",
+            params={"grant_type": "th_refresh_token", "access_token": token},
+            timeout=20,
+        )
+        response.raise_for_status()
+        refreshed = response.json()
+        new_token = refreshed.get("access_token")
+        if not new_token:
+            raise RuntimeError("Meta không trả về token mới.")
+        account.encrypted_token = encrypt_token(new_token)
+        expires_in = int(refreshed.get("expires_in") or 0)
+        account.token_expires_at = datetime.fromtimestamp(now().timestamp() + expires_in, tz=timezone.utc) if expires_in > 0 else None
+        account.status = "connected"
+        account.last_error = ""
+        log_event("Làm mới Threads token thành công", account.username or account.label, account_id=account.id)
+        db.session.commit()
+        flash("Đã làm mới token Threads.", "success")
+    except Exception:
+        db.session.rollback()
+        account = db.session.get(ThreadsAccount, account_id)
+        account.last_error = "Không làm mới được token. Hãy kết nối OAuth lại nếu token đã hết hạn hoặc quyền bị thu hồi."
+        db.session.commit()
+        flash(account.last_error, "error")
     return redirect(url_for("accounts"))
 
 
