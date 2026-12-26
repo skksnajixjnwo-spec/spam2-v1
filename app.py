@@ -68,6 +68,7 @@ class Settings(db.Model):
     connected_source_enabled = db.Column(db.Boolean, default=True)
     continuous_enabled = db.Column(db.Boolean, default=True)
     scan_interval_seconds = db.Column(db.Integer, default=600)
+    comment_interval_seconds = db.Column(db.Integer, default=1800)
     max_tasks_per_scan = db.Column(db.Integer, default=5)
     max_retries = db.Column(db.Integer, default=3)
     max_daily_comments = db.Column(db.Integer, default=1000)
@@ -187,7 +188,8 @@ def settings():
         s.keyword_source_enabled = bool(request.form.get("keyword_source_enabled"))
         s.connected_source_enabled = bool(request.form.get("connected_source_enabled"))
         s.continuous_enabled = bool(request.form.get("continuous_enabled"))
-        s.scan_interval_seconds = 600  # fixed requested 10-minute queue scan
+        s.scan_interval_seconds = max(60, min(3600, int(request.form.get("scan_interval_seconds") or 600)))
+        s.comment_interval_seconds = max(300, min(86400, int(request.form.get("comment_interval_seconds") or 1800)))
         s.max_tasks_per_scan = max(1, min(50, int(request.form.get("max_tasks_per_scan") or 5)))
         s.max_retries = max(1, min(5, int(request.form.get("max_retries") or 3)))
         # 1,000 is a configurable hard ceiling, not a target or a promise of delivery.
@@ -277,6 +279,9 @@ def bootstrap():
     if "max_daily_comments" not in settings_cols:
         with db.engine.begin() as conn:
             conn.execute(text("ALTER TABLE settings ADD COLUMN max_daily_comments INTEGER NOT NULL DEFAULT 1000"))
+    if "comment_interval_seconds" not in settings_cols:
+        with db.engine.begin() as conn:
+            conn.execute(text("ALTER TABLE settings ADD COLUMN comment_interval_seconds INTEGER NOT NULL DEFAULT 1800"))
     task_cols = {c["name"] for c in inspector.get_columns("task")}
     with db.engine.begin() as conn:
         if "task_type" not in task_cols:
