@@ -388,7 +388,7 @@ def add_template():
     if title and body:
         db.session.add(CommentTemplate(title=title, body=body, topic=request.form.get("topic",""),
                                        created_by=current_user.id, approved=not get_settings().require_approval))
-        db.session.commit(); flash("Đã lưu mẫu ở trạng thái chờ duyệt.", "success")
+        db.session.commit(); flash("Đã lưu mẫu. " + ("Mẫu đang chờ Admin duyệt." if get_settings().require_approval else "Mẫu đã được tự duyệt theo cài đặt."), "success")
     return redirect(url_for("content"))
 
 @app.route("/review")
@@ -436,7 +436,13 @@ def logs():
 
 @app.get("/health")
 def health():
-    return {"status":"ok","service":"threads-auto-pro-v1"}
+    try:
+        from sqlalchemy import text
+        db.session.execute(text("SELECT 1"))
+        return {"status": "ok", "database": "ok", "service": "threads-auto-pro-v1"}, 200
+    except Exception:
+        db.session.rollback()
+        return {"status": "degraded", "database": "unavailable", "service": "threads-auto-pro-v1"}, 503
 
 def bootstrap():
     db.create_all()
@@ -453,7 +459,7 @@ def bootstrap():
     account_cols = {c["name"] for c in inspector.get_columns("threads_account")}
     if "token_expires_at" not in account_cols:
         with db.engine.begin() as conn:
-            conn.execute(text("ALTER TABLE threads_account ADD COLUMN token_expires_at TIMESTAMP NULL"))
+            conn.execute(text("ALTER TABLE threads_account ADD COLUMN token_expires_at TIMESTAMP WITH TIME ZONE NULL"))
     task_cols = {c["name"] for c in inspector.get_columns("task")}
     with db.engine.begin() as conn:
         if "task_type" not in task_cols:
