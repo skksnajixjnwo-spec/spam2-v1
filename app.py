@@ -1,13 +1,14 @@
 import os, secrets
 from datetime import datetime, timezone
 from functools import wraps
-from flask import Flask, render_template, request, redirect, url_for, flash, abort
+from flask import Flask, render_template, request, redirect, url_for, flash, abort, session
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
 from flask_wtf.csrf import CSRFProtect
 from werkzeug.security import generate_password_hash, check_password_hash
 from dotenv import load_dotenv
 from cryptography.fernet import Fernet
+import requests
 
 load_dotenv()
 app = Flask(__name__)
@@ -171,6 +172,87 @@ def accounts():
             flash("Đã thêm hồ sơ tài khoản. Hãy kết nối OAuth chính thức trước khi sử dụng.", "success")
         return redirect(url_for("accounts"))
     return render_template("accounts.html", accounts=ThreadsAccount.query.order_by(ThreadsAccount.priority).all())
+
+@app.get("/accounts/<int:account_id>/connect")
+@login_required
+def connect_threads_account(account_id):
+    account = db.get_or_404(ThreadsAccount, account_id)
+    app_id = os.getenv("META_APP_ID", "").strip()
+    redirect_uri = os.getenv("META_REDIRECT_URI", "https://spam2-v1.onrender.com/auth/meta/callback").strip()
+    if not app_id:
+        flash("Thiếu META_APP_ID trong Environment của Render.", "error")
+        return redirect(url_for("accounts"))
+    state = secrets.token_urlsafe(32)
+    session["threads_oauth_state"] = state
+    session["threads_oauth_account_id"] = account.id
+    scopes = os.getenv("META_SCOPES", "threads_basic,threads_read_replies,threads_manage_replies")
+    from urllib.parse import urlencode
+    params = urlencode({"client_id": app_id, "redirect_uri": redirect_uri,
+                        "scope": scopes, "response_type": "code", "state": state})
+    return redirect("https://threads.net/oauth/authorize?" + params)
+
+
+@app.get("/auth/meta/callback")
+@login_required
+def meta_oauth_callback():
+    error = request.args.get("error_description") or request.args.get("error")
+    if error:
+        flash("Bạn chưa cấp quyền Threads: " + error[:240], "error")
+        return redirect(url_for("accounts"))
+    code = request.args.get("code", "").strip()
+    returned_state = request.args.get("state", "")
+    expected_state = session.pop("threads_oauth_state", None)
+    account_id = session.pop("threads_oauth_account_id", None)
+    if not code or not expected_state or not secrets.compare_digest(returned_state, expected_state):
+        flash("OAuth không hợp lệ hoặc đã hết phiên. Vui lòng thử kết nối lại.", "error")
+        return redirect(url_for("accounts"))
+    account = db.session.get(ThreadsAccount, account_id) if account_id else None
+    app_id = os.getenv("META_APP_ID", "").strip()
+    app_secret = os.getenv("META_APP_SECRET", "").strip()
+    redirect_uri = os.getenv("META_REDIRECT_URI", "https://spam2-v1.onrender.com/auth/meta/callback").strip()
+    if not account or not app_id or not app_secret:
+        flash("Thiếu tài khoản hoặc cấu hình META_APP_ID/META_APP_SECRET trên Render.", "error")
+        return redirect(url_for("accounts"))
+    try:
+        token_response = requests.post("https://graph.threads.net/oauth/access_token",
+            data={"client_id": app_id, "client_secret": app_secret,
+                  "grant_type": "authorization_code", "redirect_uri": redirect_uri, "code": code},
+            timeout=20)
+        token_response.raise_for_status()
+        token_data = token_response.json()
+        short_token = token_data.get("access_token")
+        user_id = str(token_data.get("user_id", ""))
+        if not short_token or not user_id:
+            raise RuntimeError("Meta không trả về access token hoặc user ID.")
+        long_response = requests.get("https://graph.threads.net/access_token",
+            params={"grant_type": "th_exchange_token", "client_secret": app_secret,
+                    "access_token": short_token}, timeout=20)
+        long_response.raise_for_status()
+        long_data = long_response.json()
+        access_token = long_data.get("access_token") or short_token
+        profile_response = requests.get("https://graph.threads.net/v1.0/me",
+            params={"fields": "id,username", "access_token": access_token}, timeout=20)
+        profile_response.raise_for_status()
+        profile = profile_response.json()
+        account.encrypted_token = encrypt_token(access_token)
+        account.threads_user_id = str(profile.get("id") or user_id)
+        account.username = profile.get("username") or account.username
+        account.status = "connected"
+        account.last_error = ""
+        log_event("Kết nối Threads thành công", account.username or account.label, account_id=account.id)
+        db.session.commit()
+        flash("Đã kết nối Threads thành công và lưu token an toàn.", "success")
+    except Exception as exc:
+        db.session.rollback()
+        account = db.session.get(ThreadsAccount, account_id)
+        if account:
+            account.status = "connection_error"
+            account.last_error = str(exc)[:500]
+            db.session.commit()
+        app.logger.exception("Threads OAuth callback failed")
+        flash("Kết nối Threads chưa thành công. Kiểm tra quyền, Redirect URI và cấu hình Meta trên Render.", "error")
+    return redirect(url_for("accounts"))
+
 
 @app.post("/accounts/<int:account_id>/pause")
 @login_required
