@@ -6,7 +6,7 @@ Bộ khung quản trị Threads đa tài khoản, giao diện tiếng Việt, Fl
 - Đăng nhập Owner/Admin, mật khẩu băm; Owner tạo Admin.
 - Dashboard, quản lý hồ sơ tài khoản, từ khóa, kho mẫu bình luận.
 - Duyệt nội dung trước khi đưa vào hàng đợi.
-- Cài đặt worker: chu kỳ 10 phút, giới hạn tác vụ mỗi lần quét, số lần thử lỗi kỹ thuật, trần bình luận nội bộ tối đa 1.000/ngày (không phải mục tiêu gửi).
+- Cài đặt điều phối: chu kỳ quét 60–3.600 giây, khoảng cách bình luận cấu hình 300–86.400 giây, giới hạn tác vụ mỗi lần quét, số lần thử lỗi kỹ thuật và trần nội bộ tối đa 1.000/ngày (không phải mục tiêu gửi).
 - Nhật ký hoạt động và trạng thái.
 - Render Blueprint gồm Web + Worker + PostgreSQL.
 - CSRF cho các biểu mẫu, biến môi trường cho bí mật.
@@ -34,7 +34,7 @@ AI rewrite là bước đề xuất cho Admin duyệt, không tự động sửa
 - Nhập `OWNER_PASSWORD`, `APP_ENCRYPTION_KEY`, Meta app credentials nếu đã có.
 - Web và Worker phải dùng cùng `DATABASE_URL` và `APP_ENCRYPTION_KEY`.
 - Kiểm tra `/health`.
-- Worker là dịch vụ riêng; chạy 24/24 tùy gói Render và trạng thái dịch vụ.
+- Worker là tiến trình riêng, cần được chạy trên hạ tầng do bạn quản lý. Website hiện tại không tự tạo dịch vụ trả phí.
 
 ## Trạng thái triển khai
 Bản này là nền tảng MVP có thể chạy giao diện và lưu dữ liệu. Chưa phải hệ thống tự bình luận thực tế cho tới khi hoàn tất OAuth/Meta API adapter, quyền và kiểm thử trên ứng dụng Meta của bạn.
