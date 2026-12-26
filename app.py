@@ -1,7 +1,7 @@
 import os, secrets
 from datetime import datetime, timezone
 from functools import wraps
-from flask import Flask, render_template, request, redirect, url_for, flash, abort, session
+from flask import Flask, render_template, request, redirect, url_for, flash, abort, session, session
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
 from flask_wtf.csrf import CSRFProtect
@@ -58,6 +58,7 @@ class ThreadsAccount(db.Model):
     encrypted_token = db.Column(db.Text, default="")
     threads_user_id = db.Column(db.String(100), default="")
     status = db.Column(db.String(30), default="needs_connection")
+    token_expires_at = db.Column(db.DateTime(timezone=True), nullable=True)
     priority = db.Column(db.Integer, default=100)
     last_error = db.Column(db.Text, default="")
     created_at = db.Column(db.DateTime(timezone=True), default=now)
@@ -254,6 +255,116 @@ def meta_oauth_callback():
     return redirect(url_for("accounts"))
 
 
+@app.get("/accounts/<int:account_id>/connect")
+@login_required
+def connect_meta(account_id):
+    account = db.get_or_404(ThreadsAccount, account_id)
+    app_id = os.getenv("META_APP_ID", "").strip()
+    redirect_uri = os.getenv("META_REDIRECT_URI", "").strip()
+    if not app_id or not redirect_uri:
+        flash("Thiếu META_APP_ID hoặc META_REDIRECT_URI trong Render Environment.", "error")
+        return redirect(url_for("accounts"))
+    state = secrets.token_urlsafe(32)
+    session["meta_oauth_state"] = state
+    session["meta_oauth_account_id"] = account.id
+    from urllib.parse import urlencode
+    params = {
+        "client_id": app_id,
+        "redirect_uri": redirect_uri,
+        "scope": "threads_basic,threads_content_publish,threads_read_replies,threads_manage_replies",
+        "response_type": "code",
+        "state": state,
+    }
+    return redirect("https://threads.net/oauth/authorize?" + urlencode(params))
+
+
+@app.get("/auth/meta/callback")
+def meta_callback():
+    expected_state = session.pop("meta_oauth_state", None)
+    account_id = session.pop("meta_oauth_account_id", None)
+    returned_state = request.args.get("state", "")
+    if not expected_state or not returned_state or not secrets.compare_digest(expected_state, returned_state):
+        flash("Phiên kết nối Meta không hợp lệ hoặc đã hết hạn. Hãy thử kết nối lại.", "error")
+        return redirect(url_for("accounts") if current_user.is_authenticated else url_for("login"))
+    if request.args.get("error"):
+        flash("Bạn đã từ chối hoặc Meta không cấp quyền kết nối.", "error")
+        return redirect(url_for("accounts") if current_user.is_authenticated else url_for("login"))
+    code = request.args.get("code", "")
+    if not code or not account_id:
+        flash("Meta không trả về mã xác thực hoặc hồ sơ tài khoản.", "error")
+        return redirect(url_for("accounts") if current_user.is_authenticated else url_for("login"))
+
+    app_id = os.getenv("META_APP_ID", "").strip()
+    app_secret = os.getenv("META_APP_SECRET", "").strip()
+    redirect_uri = os.getenv("META_REDIRECT_URI", "").strip()
+    if not all((app_id, app_secret, redirect_uri)):
+        flash("Thiếu cấu hình OAuth Meta trên máy chủ.", "error")
+        return redirect(url_for("accounts") if current_user.is_authenticated else url_for("login"))
+
+    try:
+        import requests
+        token_response = requests.post(
+            "https://graph.threads.net/oauth/access_token",
+            data={
+                "client_id": app_id,
+                "client_secret": app_secret,
+                "grant_type": "authorization_code",
+                "redirect_uri": redirect_uri,
+                "code": code,
+            },
+            timeout=20,
+        )
+        token_response.raise_for_status()
+        short_token_data = token_response.json()
+        short_token = short_token_data.get("access_token")
+        if not short_token:
+            raise RuntimeError("Meta không trả về access token.")
+
+        long_response = requests.get(
+            "https://graph.threads.net/access_token",
+            params={
+                "grant_type": "th_exchange_token",
+                "client_secret": app_secret,
+                "access_token": short_token,
+            },
+            timeout=20,
+        )
+        long_response.raise_for_status()
+        long_token_data = long_response.json()
+        access_token = long_token_data.get("access_token")
+        if not access_token:
+            raise RuntimeError("Không đổi được token dài hạn từ Meta.")
+
+        profile_response = requests.get(
+            "https://graph.threads.net/v1.0/me",
+            params={"fields": "id,username", "access_token": access_token},
+            timeout=20,
+        )
+        profile_response.raise_for_status()
+        profile = profile_response.json()
+        threads_user_id = str(profile.get("id") or short_token_data.get("user_id") or "")
+        if not threads_user_id:
+            raise RuntimeError("Không lấy được Threads user ID.")
+        account = db.get_or_404(ThreadsAccount, int(account_id))
+        account.encrypted_token = encrypt_token(access_token)
+        account.threads_user_id = threads_user_id
+        account.username = profile.get("username") or account.username
+        account.status = "connected"
+        account.last_error = ""
+        expires_in = int(long_token_data.get("expires_in") or 0)
+        account.token_expires_at = datetime.fromtimestamp(
+            now().timestamp() + expires_in, tz=timezone.utc
+        ) if expires_in > 0 else None
+        log_event("Đã kết nối Threads OAuth", account.username or account.label, account_id=account.id)
+        db.session.commit()
+        flash("Đã kết nối Threads thành công. Hãy kiểm tra quyền được cấp trước khi bật tác vụ.", "success")
+    except Exception as exc:
+        db.session.rollback()
+        app.logger.exception("Threads OAuth callback failed")
+        flash("Kết nối Threads thất bại. Kiểm tra cấu hình Meta, Redirect URI và quyền ứng dụng rồi thử lại.", "error")
+    return redirect(url_for("accounts") if current_user.is_authenticated else url_for("login"))
+
+
 @app.post("/accounts/<int:account_id>/pause")
 @login_required
 def pause_account(account_id):
@@ -364,7 +475,7 @@ def bootstrap():
     if "comment_interval_seconds" not in settings_cols:
         with db.engine.begin() as conn:
             conn.execute(text("ALTER TABLE settings ADD COLUMN comment_interval_seconds INTEGER NOT NULL DEFAULT 1800"))
-    task_cols = {c["name"] for c in inspector.get_columns("task")}
+    account_cols = {c["name"] for c in inspector.get_columns("threads_account")}\n    if "token_expires_at" not in account_cols:\n        with db.engine.begin() as conn:\n            conn.execute(text("ALTER TABLE threads_account ADD COLUMN token_expires_at TIMESTAMP NULL"))\n    task_cols = {c["name"] for c in inspector.get_columns("task")}
     with db.engine.begin() as conn:
         if "task_type" not in task_cols:
             conn.execute(text("ALTER TABLE task ADD COLUMN task_type VARCHAR(20) NOT NULL DEFAULT 'comment'"))
