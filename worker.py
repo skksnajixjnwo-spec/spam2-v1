@@ -8,8 +8,8 @@ Important safety behavior:
 - Actual publishing adapter is intentionally disabled until current Meta API permissions
   and supported endpoints are configured and verified for the app.
 """
-import os, time
-from datetime import datetime, timezone, date
+import os, signal, time
+from datetime import datetime, timezone
 from app import app, db, Settings, Task, ThreadsAccount, EventLog
 
 def event(name, details="", level="info", account_id=None, task_id=None):
@@ -54,15 +54,33 @@ def process_scan():
     db.session.commit()
 
 def main():
-    interval = max(60, int(os.getenv("WORKER_INTERVAL_SECONDS","600")))
-    print(f"THREADS AUTO PRO worker started; scan interval={interval}s")
-    while True:
+    stopping = False
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+        print(f"worker received signal {signum}; stopping after current scan")
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    fallback_interval = max(60, int(os.getenv("WORKER_INTERVAL_SECONDS", "600")))
+    print("THREADS AUTO PRO worker started; continuous background mode enabled")
+    while not stopping:
+        wait_seconds = fallback_interval
         try:
             with app.app_context():
-                process_scan()
+                s = Settings.query.first()
+                if s:
+                    wait_seconds = max(60, min(3600, int(s.scan_interval_seconds or fallback_interval)))
+                    if s.continuous_enabled:
+                        process_scan()
+                    else:
+                        print("continuous processing is paused in dashboard settings")
         except Exception as exc:
             print("worker error:", str(exc))
-        time.sleep(interval)
+        # Sleep in short increments so Render shutdown signals are handled promptly.
+        deadline = time.monotonic() + wait_seconds
+        while not stopping and time.monotonic() < deadline:
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
+    print("THREADS AUTO PRO worker stopped cleanly")
 
 if __name__ == "__main__":
     main()
