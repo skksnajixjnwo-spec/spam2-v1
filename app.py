@@ -12,7 +12,12 @@ import requests
 
 load_dotenv()
 app = Flask(__name__)
-app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "dev-only-change-me")
+app.config.update(
+    SECRET_KEY=os.getenv("SECRET_KEY", "dev-only-change-me"),
+    SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE", "true").lower() == "true",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+)
 db_url = os.getenv("DATABASE_URL", "sqlite:///threads_auto_pro_dev.db")
 if db_url.startswith("postgres://"):
     db_url = db_url.replace("postgres://", "postgresql+psycopg://", 1)
