@@ -269,7 +269,7 @@ def meta_oauth_callback():
             account.status = "connection_error"
             account.last_error = "Meta từ chối kết nối hoặc cấu hình OAuth chưa đúng. Hãy kiểm tra quyền ứng dụng và Redirect URI."
             db.session.commit()
-        app.logger.exception("Threads OAuth callback failed")
+        app.logger.error("Threads OAuth callback failed (%s)", type(exc).__name__)
         flash("Kết nối Threads chưa thành công. Kiểm tra quyền, Redirect URI và cấu hình Meta trên Render.", "error")
     return redirect(url_for("accounts") if current_user.is_authenticated else url_for("login"))
 
