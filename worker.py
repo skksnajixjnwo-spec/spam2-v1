@@ -19,8 +19,16 @@ def process_scan():
     s = Settings.query.first()
     if not s or not s.auto_enabled:
         return
-    # The worker manages approved queue items, but publishing is fail-closed until
-    # an approved Meta API adapter is configured and validated.
+    # Auto-approve queued tasks only when the account owner explicitly disables review.
+    # Publishing remains fail-closed until the official Meta API adapter is configured.
+    if not s.require_approval:
+        pending = Task.query.filter_by(status="needs_approval", task_type="comment").limit(100).all()
+        for item in pending:
+            item.status = "approved"
+            item.last_error = ""
+            event("Tự động duyệt tác vụ", f"Task #{item.id} theo cài đặt Admin", task_id=item.id)
+        if pending:
+            db.session.commit()
     today = datetime.now(timezone.utc).date()
     used_today = Task.query.filter(
         Task.task_type == "comment", Task.status == "sent", Task.sent_at.isnot(None)
