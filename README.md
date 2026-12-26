@@ -5,7 +5,7 @@ Bộ khung quản trị Threads đa tài khoản, giao diện tiếng Việt, Fl
 ## Có trong bản này
 - Đăng nhập Owner/Admin, mật khẩu băm; Owner tạo Admin.
 - Dashboard, quản lý hồ sơ tài khoản, từ khóa, kho mẫu bình luận.
-- Duyệt nội dung trước khi đưa vào hàng đợi.
+- Duyệt thủ công hoặc bật tự động duyệt nội dung trong Cài đặt; tự duyệt chỉ chuyển tác vụ vào hàng đợi, không tự gửi khi chưa có API adapter.
 - Cài đặt điều phối: chu kỳ quét 60–3.600 giây, khoảng cách bình luận cấu hình 300–86.400 giây, giới hạn tác vụ mỗi lần quét, số lần thử lỗi kỹ thuật và trần nội bộ tối đa 1.000/ngày (không phải mục tiêu gửi).
 - Nhật ký hoạt động và trạng thái.
 - Render Blueprint gồm Web + Worker + PostgreSQL.
