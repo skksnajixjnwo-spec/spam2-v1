@@ -1,0 +1,11 @@
+{% extends "base.html" %}{% block heading %}Lịch sử bài viết & bình luận{% endblock %}{% block content %}
+<section class="panel"><div class="panel-head"><h3>Lịch sử tác vụ</h3><span class="status connected">{{ tasks|length }} mục gần nhất</span></div>
+<form method="get" class="inline-form"><select name="type"><option value="">Tất cả hoạt động</option><option value="publish" {% if type_filter=='publish' %}selected{% endif %}>Bài đăng</option><option value="reply" {% if type_filter=='reply' %}selected{% endif %}>Bình luận / trả lời</option></select><select name="status"><option value="">Tất cả trạng thái</option>{% for st in ['needs_approval','approved','sent','failed','waiting_account','needs_api_setup','rejected'] %}<option value="{{ st }}" {% if status_filter==st %}selected{% endif %}>{{ st }}</option>{% endfor %}</select><button class="primary">Lọc</button></form>
+{% for t in tasks %}<article class="review-card"><div class="panel-head"><b>#{{ t.id }} · {% if t.task_type=='publish' %}Bài đăng{% elif t.task_type=='reply' %}Bình luận / trả lời{% else %}{{ t.task_type }}{% endif %}</b><span class="status {{ 'connected' if t.status=='sent' else 'needs_connection' }}">{{ t.status }}</span></div>
+<p>{{ t.content }}</p><small>Đích: {{ t.target_text or t.target_id }} · Tạo lúc: {{ t.created_at }}</small>
+{% if t.scheduled_at %}<small>Lịch chạy: {{ t.scheduled_at }} UTC</small>{% endif %}
+{% if t.sent_at %}<small>Đã thực hiện: {{ t.sent_at }}</small>{% endif %}
+{% if t.result_url %}<p><a href="{{ t.result_url }}" target="_blank" rel="noopener">Mở bài viết / bình luận trên Threads →</a></p>{% elif t.published_media_id %}<small>Threads media ID: {{ t.published_media_id }}</small>{% endif %}
+{% if t.last_error %}<small class="error">{{ t.last_error }}</small>{% endif %}
+</article>{% else %}<p class="empty">Chưa có bài viết hoặc bình luận trong lịch sử.</p>{% endfor %}
+</section>{% endblock %}
