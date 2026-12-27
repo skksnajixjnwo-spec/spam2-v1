@@ -1,65 +1,162 @@
 """
-Background queue worker.
-Important safety behavior:
-- Does not scrape arbitrary public Threads posts.
-- Does not bypass Meta limits by switching identities.
-- Retries only transient technical failures within configured bounds.
-- Content rejection goes back to Admin review; no automatic rewrite-and-resend.
-- Actual publishing adapter is intentionally disabled until current Meta API permissions
-  and supported endpoints are configured and verified for the app.
+Threads scheduler/worker.
+- Publishes user-authored posts and approved replies through the official Threads API.
+- Auto-replies only to incoming replies under the connected user's own Threads posts.
+- Never searches or mass-comments arbitrary public posts.
 """
 import os, signal, time
-from datetime import datetime, timezone
-from app import app, db, Settings, Task, ThreadsAccount, EventLog
+from datetime import datetime, timezone, timedelta
+import requests
+from app import app, db, Settings, Task, ThreadsAccount, EventLog, CommentTemplate, decrypt_token, graph_url
 
 def event(name, details="", level="info", account_id=None, task_id=None):
     db.session.add(EventLog(event=name, details=details, level=level, account_id=account_id, task_id=task_id))
 
-def process_scan():
-    s = Settings.query.first()
-    if not s or not s.auto_enabled:
+def api_get(path, token, params=None):
+    p = dict(params or {})
+    p["access_token"] = token
+    response = requests.get(graph_url(path), params=p, timeout=25)
+    response.raise_for_status()
+    return response.json()
+
+def api_post(path, token, params):
+    p = dict(params)
+    p["access_token"] = token
+    response = requests.post(graph_url(path), params=p, timeout=30)
+    response.raise_for_status()
+    return response.json()
+
+def collect_incoming_replies(settings):
+    """Create one queued reply per new incoming comment on our own posts."""
+    accounts = ThreadsAccount.query.filter_by(status="connected").all()
+    templates = CommentTemplate.query.filter_by(enabled=True, approved=True).order_by(CommentTemplate.id.asc()).all()
+    if not templates:
         return
-    # Auto-approve queued tasks only when the account owner explicitly disables review.
-    # Publishing remains fail-closed until the official Meta API adapter is configured.
-    if not s.require_approval:
-        pending = Task.query.filter_by(status="needs_approval", task_type="comment").limit(100).all()
+    for account in accounts:
+        try:
+            token = decrypt_token(account.encrypted_token)
+            posts_data = api_get(f"{account.threads_user_id}/threads", token,
+                                 {"fields":"id,text,permalink,timestamp", "limit":25})
+            for post in posts_data.get("data", []):
+                post_id = str(post.get("id") or "")
+                if not post_id:
+                    continue
+                replies_data = api_get(f"{post_id}/replies", token,
+                                       {"fields":"id,text,username,is_reply_owned_by_me,root_post", "limit":50})
+                for incoming in replies_data.get("data", []):
+                    reply_id = str(incoming.get("id") or "")
+                    if not reply_id or incoming.get("is_reply_owned_by_me"):
+                        continue
+                    exists = Task.query.filter_by(task_type="reply", target_id=reply_id).first()
+                    if exists:
+                        continue
+                    template = templates[Task.query.filter_by(task_type="reply").count() % len(templates)]
+                    task = Task(source="auto_reply", target_id=reply_id,
+                                target_url=post.get("permalink") or "",
+                                target_text=(incoming.get("username") or "Người dùng") + ": " + (incoming.get("text") or "")[:400],
+                                content=template.body, status="needs_approval" if settings.require_approval else "approved",
+                                account_id=account.id, task_type="reply")
+                    db.session.add(task)
+                    event("Phát hiện bình luận mới", f"Đã tạo phản hồi chờ xử lý cho bài {post_id}.",
+                          account_id=account.id)
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            event("Không đọc được bình luận Threads", f"Tài khoản @{account.username}: {type(exc).__name__}",
+                  "warning", account.id)
+            db.session.commit()
+
+def publish_task(task, account):
+    token = decrypt_token(account.encrypted_token)
+    if task.task_type == "publish":
+        created = api_post(f"{account.threads_user_id}/threads", token,
+                           {"media_type":"TEXT", "text":task.content})
+    elif task.task_type == "reply":
+        if not task.target_id or task.target_id == "own_profile":
+            raise RuntimeError("Thiếu ID bài viết/bình luận cần phản hồi.")
+        created = api_post(f"{account.threads_user_id}/threads", token,
+                           {"media_type":"TEXT", "text":task.content, "reply_to_id":task.target_id})
+    else:
+        raise RuntimeError("Loại tác vụ không được hỗ trợ.")
+    creation_id = str(created.get("id") or "")
+    if not creation_id:
+        raise RuntimeError("Meta không trả về ID container.")
+    published = api_post(f"{account.threads_user_id}/threads_publish", token,
+                         {"creation_id":creation_id})
+    media_id = str(published.get("id") or "")
+    if not media_id:
+        raise RuntimeError("Meta không trả về ID bài đã đăng.")
+    permalink = ""
+    try:
+        media = api_get(media_id, token, {"fields":"id,permalink"})
+        permalink = media.get("permalink") or ""
+    except Exception:
+        pass
+    task.published_media_id = media_id
+    task.result_url = permalink
+    task.status = "sent"
+    task.sent_at = datetime.now(timezone.utc)
+    task.last_error = ""
+    event("Đã đăng nội dung Threads" if task.task_type == "publish" else "Đã gửi phản hồi Threads",
+          f"Task #{task.id} · media {media_id}", account_id=account.id, task_id=task.id)
+
+def process_scan():
+    settings = Settings.query.first()
+    if not settings or not settings.auto_enabled:
+        return
+    if not settings.require_approval:
+        pending = Task.query.filter_by(status="needs_approval").filter(Task.task_type.in_(["publish","reply"])).limit(100).all()
         for item in pending:
             item.status = "approved"
-            item.last_error = ""
             event("Tự động duyệt tác vụ", f"Task #{item.id} theo cài đặt Admin", task_id=item.id)
         if pending:
             db.session.commit()
+    if getattr(settings, "auto_reply_enabled", False):
+        collect_incoming_replies(settings)
     today = datetime.now(timezone.utc).date()
-    used_today = Task.query.filter(
-        Task.task_type == "comment", Task.status == "sent", Task.sent_at.isnot(None)
-    ).all()
-    used_today = sum(1 for item in used_today if item.sent_at.date() == today)
-    remaining_today = max(0, int(s.max_daily_comments or 1000) - used_today)
-    if remaining_today <= 0:
-        event("Đạt giới hạn bình luận trong ngày", f"Đã dùng {used_today}/{s.max_daily_comments}; hàng đợi được giữ lại.", "warning")
+    sent_today = Task.query.filter(Task.status=="sent", Task.sent_at.isnot(None)).all()
+    used_today = sum(1 for item in sent_today if item.sent_at.date() == today)
+    remaining = max(0, int(settings.max_daily_comments or 1000) - used_today)
+    if remaining <= 0:
+        event("Đạt giới hạn tác vụ trong ngày", f"Đã dùng {used_today}/{settings.max_daily_comments}; hàng đợi được giữ lại.", "warning")
         db.session.commit()
         return
-    candidates = Task.query.filter_by(status="approved", task_type="comment").order_by(Task.created_at.asc()).limit(min(s.max_tasks_per_scan, remaining_today)).all()
-    for task in candidates:
-        account = db.session.get(ThreadsAccount, task.account_id) if task.account_id else None
-        if not account or account.status != "connected":
-            account = ThreadsAccount.query.filter_by(status="connected").order_by(ThreadsAccount.priority.asc()).first()
-        if not account:
-            task.status = "waiting_account"
-            task.last_error = "Không có tài khoản đã kết nối và đủ điều kiện."
-            event("Chờ tài khoản hợp lệ", task.last_error, "warning", task_id=task.id)
-            continue
-        # Never move a task to another identity to evade a platform restriction.
-        if account.status == "limited":
-            task.status = "paused_platform_limit"
-            task.last_error = "Tài khoản bị giới hạn; cần Admin kiểm tra."
-            event("Meta giới hạn tác vụ", task.last_error, "warning", account.id, task.id)
-            continue
-        task.status = "needs_api_setup"
-        task.account_id = account.id
-        task.last_error = "Chưa cấu hình/kiểm chứng adapter Threads API; chưa gửi ra ngoài."
-        event("Chờ cấu hình Meta API", task.last_error, "warning", account.id, task.id)
-    db.session.commit()
+    last_sent = Task.query.filter_by(status="sent").filter(Task.sent_at.isnot(None)).order_by(Task.sent_at.desc()).first()
+    if last_sent and last_sent.sent_at:
+        elapsed = (datetime.now(timezone.utc) - last_sent.sent_at.replace(tzinfo=timezone.utc) if last_sent.sent_at.tzinfo is None else datetime.now(timezone.utc) - last_sent.sent_at).total_seconds()
+        if elapsed < max(300, int(settings.comment_interval_seconds or 1800)):
+            return
+    due = datetime.now(timezone.utc)
+    candidates = Task.query.filter(Task.status=="approved", Task.task_type.in_(["publish","reply"]),
+                                   db.or_(Task.scheduled_at.is_(None), Task.scheduled_at <= due)) if hasattr(db, "or_") else None
+    if candidates is None:
+        from sqlalchemy import or_
+        candidates = Task.query.filter(Task.status=="approved", Task.task_type.in_(["publish","reply"]),
+                                       or_(Task.scheduled_at.is_(None), Task.scheduled_at <= due))
+    task = candidates.order_by(Task.created_at.asc()).first()
+    if not task:
+        return
+    account = db.session.get(ThreadsAccount, task.account_id) if task.account_id else None
+    if not account or account.status != "connected":
+        task.status = "waiting_account"
+        task.last_error = "Tài khoản chưa kết nối hoặc không còn hoạt động."
+        event("Chờ tài khoản hợp lệ", task.last_error, "warning", task_id=task.id)
+        db.session.commit()
+        return
+    try:
+        publish_task(task, account)
+        db.session.commit()
+    except requests.HTTPError as exc:
+        status_code = exc.response.status_code if exc.response is not None else 0
+        task.status = "failed"
+        task.last_error = f"Meta API từ chối tác vụ (HTTP {status_code}). Kiểm tra quyền, ID đích và giới hạn Meta."
+        event("Gửi Threads thất bại", task.last_error, "warning", account.id, task.id)
+        db.session.commit()
+    except Exception as exc:
+        task.status = "failed"
+        task.last_error = f"Tác vụ chưa gửi được: {type(exc).__name__}. Kiểm tra cấu hình và quyền API."
+        event("Gửi Threads thất bại", task.last_error, "warning", account.id, task.id)
+        db.session.commit()
 
 def main():
     stopping = False
@@ -70,21 +167,18 @@ def main():
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     fallback_interval = max(60, int(os.getenv("WORKER_INTERVAL_SECONDS", "600")))
-    print("THREADS AUTO PRO worker started; continuous background mode enabled")
+    print("THREADS AUTO PRO worker started")
     while not stopping:
         wait_seconds = fallback_interval
         try:
             with app.app_context():
-                s = Settings.query.first()
-                if s:
-                    wait_seconds = max(60, min(3600, int(s.scan_interval_seconds or fallback_interval)))
-                    if s.continuous_enabled:
+                settings = Settings.query.first()
+                if settings:
+                    wait_seconds = max(60, min(3600, int(settings.scan_interval_seconds or fallback_interval)))
+                    if settings.continuous_enabled:
                         process_scan()
-                    else:
-                        print("continuous processing is paused in dashboard settings")
         except Exception as exc:
-            print("worker error:", str(exc))
-        # Sleep in short increments so Render shutdown signals are handled promptly.
+            print("worker error:", type(exc).__name__)
         deadline = time.monotonic() + wait_seconds
         while not stopping and time.monotonic() < deadline:
             time.sleep(min(5, max(0, deadline - time.monotonic())))
