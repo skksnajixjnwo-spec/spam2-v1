@@ -7,6 +7,7 @@ Threads scheduler/worker.
 import os, signal, time
 from datetime import datetime, timezone, timedelta
 import requests
+from sqlalchemy import or_
 from app import app, db, Settings, Task, ThreadsAccount, EventLog, CommentTemplate, decrypt_token, graph_url
 
 def event(name, details="", level="info", account_id=None, task_id=None):
@@ -128,11 +129,7 @@ def process_scan():
             return
     due = datetime.now(timezone.utc)
     candidates = Task.query.filter(Task.status=="approved", Task.task_type.in_(["publish","reply"]),
-                                   db.or_(Task.scheduled_at.is_(None), Task.scheduled_at <= due)) if hasattr(db, "or_") else None
-    if candidates is None:
-        from sqlalchemy import or_
-        candidates = Task.query.filter(Task.status=="approved", Task.task_type.in_(["publish","reply"]),
-                                       or_(Task.scheduled_at.is_(None), Task.scheduled_at <= due))
+                                   or_(Task.scheduled_at.is_(None), Task.scheduled_at <= due))
     task = candidates.order_by(Task.created_at.asc()).first()
     if not task:
         return
