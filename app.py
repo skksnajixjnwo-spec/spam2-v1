@@ -397,6 +397,7 @@ def create_content_task():
     content_text = request.form.get("content", "").strip()
     account_id = request.form.get("account_id", type=int)
     target_id = request.form.get("target_id", "").strip()
+    target_url = request.form.get("target_url", "").strip()[:500]
     if not content_text or len(content_text) > 500:
         flash("Nội dung phải có từ 1 đến 500 ký tự.", "error")
         return redirect(url_for("content"))
@@ -419,7 +420,7 @@ def create_content_task():
             flash("Thời gian lên lịch không hợp lệ hoặc đã qua.", "error")
             return redirect(url_for("content"))
     settings_obj = get_settings()
-    task = Task(source="manual", target_id=target_id or "own_profile",
+    task = Task(source="manual", target_id=target_id or "own_profile", target_url=target_url,
                 target_text="Bài đăng mới trên tài khoản" if task_type == "publish" else "Phản hồi ID: " + target_id,
                 content=content_text, status="needs_approval" if settings_obj.require_approval else "approved",
                 account_id=account.id, task_type=task_type, scheduled_at=scheduled_at)
@@ -444,6 +445,37 @@ def history():
         query = query.filter_by(task_type=type_filter)
     return render_template("history.html", tasks=query.limit(300).all(),
                            status_filter=status_filter, type_filter=type_filter)
+
+@app.post("/history/task/<int:task_id>/cancel")
+@login_required
+def cancel_task(task_id):
+    task = db.get_or_404(Task, task_id)
+    if task.status not in ("needs_approval", "approved", "waiting_account", "failed"):
+        flash("Tác vụ này không còn ở trạng thái có thể hủy.", "error")
+        return redirect(url_for("history"))
+    task.status = "canceled"
+    task.last_error = ""
+    log_event("Đã hủy tác vụ", f"Task #{task.id}", "warning", task.account_id, task.id)
+    db.session.commit()
+    flash("Đã hủy tác vụ; worker sẽ bỏ qua tác vụ này.", "success")
+    return redirect(url_for("history"))
+
+
+@app.post("/history/task/<int:task_id>/retry")
+@login_required
+def retry_task(task_id):
+    task = db.get_or_404(Task, task_id)
+    if task.status not in ("failed", "waiting_account"):
+        flash("Chỉ có thể đưa tác vụ lỗi hoặc đang chờ tài khoản trở lại hàng đợi.", "error")
+        return redirect(url_for("history"))
+    task.status = "needs_approval"
+    task.last_error = ""
+    task.scheduled_at = None
+    log_event("Đưa tác vụ lỗi về chờ duyệt", f"Task #{task.id}", "warning", task.account_id, task.id)
+    db.session.commit()
+    flash("Đã đưa tác vụ về danh sách chờ duyệt để kiểm tra trước khi gửi lại.", "success")
+    return redirect(url_for("history"))
+
 
 @app.post("/content/template")
 @login_required
