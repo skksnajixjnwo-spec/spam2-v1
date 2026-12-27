@@ -207,7 +207,7 @@ def connect_threads_account(account_id):
     state = secrets.token_urlsafe(32)
     session["threads_oauth_state"] = state
     session["threads_oauth_account_id"] = account.id
-    scopes = os.getenv("META_SCOPES", "threads_basic,threads_content_publish,threads_read_replies,threads_manage_replies")
+    scopes = os.getenv("META_SCOPES", "threads_basic,threads_content_publish,threads_read_replies,threads_manage_replies,threads_keyword_search")
     from urllib.parse import urlencode
     params = urlencode({"client_id": app_id, "redirect_uri": redirect_uri,
                         "scope": scopes, "response_type": "code", "state": state})
@@ -495,6 +495,24 @@ def add_template():
 def review():
     return render_template("review.html", tasks=Task.query.filter_by(status="needs_approval").order_by(Task.created_at.desc()).all(),
                            templates=CommentTemplate.query.filter_by(approved=False).all())
+
+@app.post("/review/task/<int:task_id>/edit")
+@login_required
+def edit_review_task(task_id):
+    task = db.get_or_404(Task, task_id)
+    if task.status != "needs_approval":
+        flash("Chỉ có thể sửa nội dung khi tác vụ đang chờ duyệt.", "error")
+        return redirect(url_for("review"))
+    content_text = request.form.get("content", "").strip()
+    if not content_text or len(content_text) > 500:
+        flash("Nội dung bình luận phải có từ 1 đến 500 ký tự.", "error")
+        return redirect(url_for("review"))
+    task.content = content_text
+    log_event("Sửa nội dung chờ duyệt", f"Task #{task.id}", account_id=task.account_id, task_id=task.id)
+    db.session.commit()
+    flash("Đã lưu nội dung chỉnh sửa.", "success")
+    return redirect(url_for("review"))
+
 
 @app.post("/review/task/<int:task_id>/<action>")
 @login_required
