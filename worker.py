@@ -8,7 +8,7 @@ import os, signal, time
 from datetime import datetime, timezone, timedelta
 import requests
 from sqlalchemy import or_
-from app import app, db, Settings, Task, ThreadsAccount, EventLog, CommentTemplate, decrypt_token, graph_url
+from app import app, db, Settings, Task, ThreadsAccount, EventLog, CommentTemplate, Keyword, decrypt_token, graph_url
 
 def event(name, details="", level="info", account_id=None, task_id=None):
     db.session.add(EventLog(event=name, details=details, level=level, account_id=account_id, task_id=task_id))
@@ -67,6 +67,73 @@ def collect_incoming_replies(settings):
                   "warning", account.id)
             db.session.commit()
 
+def collect_keyword_posts(settings):
+    """Discover public posts only for user-configured keywords; every result stays in manual review."""
+    if not getattr(settings, "keyword_source_enabled", False):
+        return
+    keywords = Keyword.query.filter_by(enabled=True).order_by(Keyword.id.asc()).all()
+    templates = CommentTemplate.query.filter_by(enabled=True, approved=True).order_by(CommentTemplate.id.asc()).all()
+    if not keywords or not templates:
+        return
+    max_new = max(1, min(5, int(settings.max_tasks_per_scan or 5)))
+    created_count = 0
+    accounts = ThreadsAccount.query.filter_by(status="connected").all()
+    for account in accounts:
+        if created_count >= max_new:
+            break
+        try:
+            token = decrypt_token(account.encrypted_token)
+            for keyword in keywords:
+                if created_count >= max_new:
+                    break
+                data = api_get("keyword_search", token, {
+                    "q": keyword.phrase,
+                    "search_type": "RECENT",
+                    "search_mode": "KEYWORD",
+                    "limit": 25,
+                    "fields": "id,text,permalink,timestamp,username"
+                })
+                for post in data.get("data", []):
+                    if created_count >= max_new:
+                        break
+                    post_id = str(post.get("id") or "")
+                    if not post_id:
+                        continue
+                    if str(post.get("username") or "").lower() == str(account.username or "").lower():
+                        continue
+                    exists = Task.query.filter_by(source="keyword_search", target_id=post_id).first()
+                    if exists:
+                        continue
+                    template = templates[created_count % len(templates)]
+                    task = Task(
+                        source="keyword_search",
+                        target_id=post_id,
+                        target_url=post.get("permalink") or "",
+                        target_text="@" + (post.get("username") or "unknown") + ": " + (post.get("text") or "")[:400],
+                        content=template.body,
+                        status="needs_approval",
+                        account_id=account.id,
+                        task_type="reply"
+                    )
+                    db.session.add(task)
+                    event("Tìm thấy bài viết công khai theo từ khóa",
+                          f"Từ khóa: {keyword.phrase}; bài viết: {post_id}. Đang chờ Admin duyệt.",
+                          account_id=account.id)
+                    created_count += 1
+            db.session.commit()
+        except requests.HTTPError as exc:
+            db.session.rollback()
+            status_code = exc.response.status_code if exc.response is not None else 0
+            event("Không thể tìm bài viết theo từ khóa",
+                  f"Meta API HTTP {status_code}; cần quyền threads_keyword_search và App Review nếu Meta yêu cầu.",
+                  "warning", account.id)
+            db.session.commit()
+        except Exception as exc:
+            db.session.rollback()
+            event("Lỗi tìm bài viết theo từ khóa", type(exc).__name__, "warning", account.id)
+            db.session.commit()
+
+
 def publish_task(task, account):
     token = decrypt_token(account.encrypted_token)
     if task.task_type == "publish":
@@ -106,7 +173,7 @@ def process_scan():
     if not settings or not settings.auto_enabled:
         return
     if not settings.require_approval:
-        pending = Task.query.filter_by(status="needs_approval").filter(Task.task_type.in_(["publish","reply"])).limit(100).all()
+        pending = Task.query.filter_by(status="needs_approval").filter(Task.source != "keyword_search").filter(Task.task_type.in_(["publish","reply"])).limit(100).all()
         for item in pending:
             item.status = "approved"
             event("Tự động duyệt tác vụ", f"Task #{item.id} theo cài đặt Admin", task_id=item.id)
@@ -114,6 +181,7 @@ def process_scan():
             db.session.commit()
     if getattr(settings, "auto_reply_enabled", False):
         collect_incoming_replies(settings)
+    collect_keyword_posts(settings)
     today = datetime.now(timezone.utc).date()
     sent_today = Task.query.filter(Task.status=="sent", Task.sent_at.isnot(None)).all()
     used_today = sum(1 for item in sent_today if item.sent_at.date() == today)
