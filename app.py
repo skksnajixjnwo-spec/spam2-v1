@@ -83,6 +83,7 @@ class ThreadsAccount(db.Model):
 class Settings(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     auto_enabled = db.Column(db.Boolean, default=False)
+    auto_reply_enabled = db.Column(db.Boolean, default=False)
     keyword_source_enabled = db.Column(db.Boolean, default=True)
     connected_source_enabled = db.Column(db.Boolean, default=True)
     continuous_enabled = db.Column(db.Boolean, default=True)
@@ -357,6 +358,7 @@ def settings():
     s = get_settings()
     if request.method == "POST":
         s.auto_enabled = bool(request.form.get("auto_enabled"))
+        s.auto_reply_enabled = bool(request.form.get("auto_reply_enabled"))
         s.keyword_source_enabled = bool(request.form.get("keyword_source_enabled"))
         s.connected_source_enabled = bool(request.form.get("connected_source_enabled"))
         s.continuous_enabled = bool(request.form.get("continuous_enabled"))
@@ -512,6 +514,9 @@ def bootstrap():
     from sqlalchemy import inspect, text
     inspector = inspect(db.engine)
     settings_cols = {c["name"] for c in inspector.get_columns("settings")}
+    if "auto_reply_enabled" not in settings_cols:
+        with db.engine.begin() as conn:
+            conn.execute(text("ALTER TABLE settings ADD COLUMN auto_reply_enabled BOOLEAN NOT NULL DEFAULT FALSE"))
     if "max_daily_comments" not in settings_cols:
         with db.engine.begin() as conn:
             conn.execute(text("ALTER TABLE settings ADD COLUMN max_daily_comments INTEGER NOT NULL DEFAULT 1000"))
