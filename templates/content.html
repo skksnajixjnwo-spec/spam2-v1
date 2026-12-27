@@ -5,11 +5,12 @@
 <label>Loại hoạt động<select name="task_type"><option value="publish">Đăng bài mới lên tài khoản của tôi</option><option value="reply">Bình luận / trả lời bài viết đã chọn</option></select></label>
 <label>Tài khoản Threads<select name="account_id" required>{% for a in accounts %}<option value="{{ a.id }}">@{{ a.username or a.label }}</option>{% endfor %}</select></label>
 <label>ID bài viết/bình luận đích (chỉ dùng khi chọn trả lời)<input name="target_id" placeholder="Threads post/reply ID"></label>
+<label>Link bài viết đích (để lưu trong lịch sử, không thay thế ID)<input name="target_url" type="url" placeholder="https://www.threads.net/@.../post/..."></label>
 <label>Nội dung<textarea name="content" rows="4" maxlength="500" placeholder="Nhập nội dung đăng hoặc bình luận (tối đa 500 ký tự)..." required></textarea></label>
 <label>Lên lịch (giờ Việt Nam, có thể để trống để đưa vào hàng đợi ngay)<input type="datetime-local" name="scheduled_at"></label>
 <button class="primary">Lưu nội dung / lịch</button>
 </form>
-<p class="empty">Bài đăng được xuất bản qua Threads API. Bình luận chỉ gửi đến ID đích bạn chủ động chọn và phải được Meta cho phép; không tự động rải bình luận hàng loạt trên bài viết công khai.</p>
+<p class="empty">Bài đăng được xuất bản qua Threads API. Với bài viết bên ngoài, hãy tự chọn bài, nhập ID đích và link để lưu lịch sử. Tác vụ bình luận cần được kiểm duyệt; ứng dụng không tự quét trang chủ hoặc bình luận đại trà lên bài viết của người khác.</p>
 {% if not accounts %}<div class="notice warning">Chưa có tài khoản Threads kết nối. Hãy kết nối tài khoản trước khi tạo lịch.</div>{% endif %}
 </section>
 <section class="panel"><div class="panel-head"><h3>Tự động trả lời bình luận trên bài viết của tôi</h3><a href="{{ url_for('settings') }}">Cài đặt →</a></div><p>Worker có thể kiểm tra bình luận mới trên các bài đăng của tài khoản đã kết nối và tạo phản hồi từ mẫu đã được duyệt. Cần bật điều phối, bật tự động trả lời và có ít nhất một mẫu đã duyệt.</p></section>
