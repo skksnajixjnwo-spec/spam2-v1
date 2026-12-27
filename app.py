@@ -398,6 +398,9 @@ def create_content_task():
     account_id = request.form.get("account_id", type=int)
     target_id = request.form.get("target_id", "").strip()
     target_url = request.form.get("target_url", "").strip()[:500]
+    if target_url and not target_url.startswith(("https://www.threads.net/", "https://threads.net/", "https://www.threads.com/", "https://threads.com/")):
+        flash("Link đích phải là URL HTTPS chính thức của Threads.", "error")
+        return redirect(url_for("content"))
     if not content_text or len(content_text) > 500:
         flash("Nội dung phải có từ 1 đến 500 ký tự.", "error")
         return redirect(url_for("content"))
