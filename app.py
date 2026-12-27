@@ -1,5 +1,6 @@
 import os, secrets, hmac, hashlib
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from functools import wraps
 from flask import Flask, render_template, request, redirect, url_for, flash, abort, session
 from flask_sqlalchemy import SQLAlchemy
@@ -123,6 +124,9 @@ class Task(db.Model):
     attempts = db.Column(db.Integer, default=0)
     task_type = db.Column(db.String(20), default="comment", nullable=False)
     sent_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    scheduled_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    published_media_id = db.Column(db.String(160), default="")
+    result_url = db.Column(db.String(500), default="")
     last_error = db.Column(db.Text, default="")
     created_at = db.Column(db.DateTime(timezone=True), default=now)
     updated_at = db.Column(db.DateTime(timezone=True), default=now, onupdate=now)
@@ -202,7 +206,7 @@ def connect_threads_account(account_id):
     state = secrets.token_urlsafe(32)
     session["threads_oauth_state"] = state
     session["threads_oauth_account_id"] = account.id
-    scopes = os.getenv("META_SCOPES", "threads_basic,threads_read_replies,threads_manage_replies")
+    scopes = os.getenv("META_SCOPES", "threads_basic,threads_content_publish,threads_read_replies,threads_manage_replies")
     from urllib.parse import urlencode
     params = urlencode({"client_id": app_id, "redirect_uri": redirect_uri,
                         "scope": scopes, "response_type": "code", "state": state})
@@ -379,7 +383,65 @@ def content():
             flash("Đã thêm từ khóa.", "success")
         return redirect(url_for("content"))
     return render_template("content.html", keywords=Keyword.query.order_by(Keyword.id.desc()).all(),
-                           templates=CommentTemplate.query.order_by(CommentTemplate.id.desc()).all())
+                           templates=CommentTemplate.query.order_by(CommentTemplate.id.desc()).all(),
+                           accounts=ThreadsAccount.query.filter_by(status="connected").order_by(ThreadsAccount.priority).all())
+
+@app.post("/content/task")
+@login_required
+def create_content_task():
+    task_type = request.form.get("task_type", "publish").strip()
+    if task_type not in ("publish", "reply"):
+        abort(400)
+    content_text = request.form.get("content", "").strip()
+    account_id = request.form.get("account_id", type=int)
+    target_id = request.form.get("target_id", "").strip()
+    if not content_text or len(content_text) > 500:
+        flash("Nội dung phải có từ 1 đến 500 ký tự.", "error")
+        return redirect(url_for("content"))
+    account = db.session.get(ThreadsAccount, account_id) if account_id else None
+    if not account or account.status != "connected":
+        flash("Hãy chọn tài khoản Threads đã kết nối.", "error")
+        return redirect(url_for("content"))
+    if task_type == "reply" and not target_id:
+        flash("Cần nhập ID bài viết/bình luận Threads muốn phản hồi.", "error")
+        return redirect(url_for("content"))
+    scheduled_at = None
+    schedule_value = request.form.get("scheduled_at", "").strip()
+    if schedule_value:
+        try:
+            local_dt = datetime.fromisoformat(schedule_value).replace(tzinfo=ZoneInfo("Asia/Ho_Chi_Minh"))
+            scheduled_at = local_dt.astimezone(timezone.utc)
+            if scheduled_at <= now():
+                raise ValueError("Lịch phải ở thời điểm tương lai.")
+        except Exception:
+            flash("Thời gian lên lịch không hợp lệ hoặc đã qua.", "error")
+            return redirect(url_for("content"))
+    settings_obj = get_settings()
+    task = Task(source="manual", target_id=target_id or "own_profile",
+                target_text="Bài đăng mới trên tài khoản" if task_type == "publish" else "Phản hồi ID: " + target_id,
+                content=content_text, status="needs_approval" if settings_obj.require_approval else "approved",
+                account_id=account.id, task_type=task_type, scheduled_at=scheduled_at)
+    db.session.add(task)
+    log_event("Tạo lịch nội dung" if scheduled_at else "Tạo nội dung",
+              f"{task_type} · tài khoản @{account.username or account.label}" +
+              (f" · chạy lúc {scheduled_at.isoformat()}" if scheduled_at else ""),
+              account_id=account.id)
+    db.session.commit()
+    flash("Đã lưu tác vụ. " + ("Đang chờ Admin duyệt." if settings_obj.require_approval else "Đã vào hàng đợi; worker cần hoạt động để thực thi."), "success")
+    return redirect(url_for("history"))
+
+@app.get("/history")
+@login_required
+def history():
+    query = Task.query.order_by(Task.created_at.desc())
+    status_filter = request.args.get("status", "").strip()
+    type_filter = request.args.get("type", "").strip()
+    if status_filter:
+        query = query.filter_by(status=status_filter)
+    if type_filter in ("publish", "reply", "comment"):
+        query = query.filter_by(task_type=type_filter)
+    return render_template("history.html", tasks=query.limit(300).all(),
+                           status_filter=status_filter, type_filter=type_filter)
 
 @app.post("/content/template")
 @login_required
@@ -466,6 +528,12 @@ def bootstrap():
             conn.execute(text("ALTER TABLE task ADD COLUMN task_type VARCHAR(20) NOT NULL DEFAULT 'comment'"))
         if "sent_at" not in task_cols:
             conn.execute(text("ALTER TABLE task ADD COLUMN sent_at TIMESTAMP NULL"))
+        if "scheduled_at" not in task_cols:
+            conn.execute(text("ALTER TABLE task ADD COLUMN scheduled_at TIMESTAMP WITH TIME ZONE NULL"))
+        if "published_media_id" not in task_cols:
+            conn.execute(text("ALTER TABLE task ADD COLUMN published_media_id VARCHAR(160) NOT NULL DEFAULT ''"))
+        if "result_url" not in task_cols:
+            conn.execute(text("ALTER TABLE task ADD COLUMN result_url VARCHAR(500) NOT NULL DEFAULT ''"))
     if not User.query.filter_by(role="owner").first():
         username=os.getenv("OWNER_USERNAME","owner")
         password=os.getenv("OWNER_PASSWORD","")
