@@ -552,5 +552,38 @@ def bootstrap():
 with app.app_context():
     bootstrap()
 
+def start_embedded_scheduler():
+    """Run the queue inside the existing single-instance web service; no paid worker required."""
+    if os.getenv("ENABLE_EMBEDDED_SCHEDULER", "true").lower() != "true":
+        return
+    if app.extensions.get("threads_scheduler"):
+        return
+    try:
+        from apscheduler.schedulers.background import BackgroundScheduler
+        import time
+        def scan_when_due():
+            with app.app_context():
+                settings_obj = Settings.query.first()
+                if not settings_obj or not settings_obj.continuous_enabled:
+                    return
+                interval = max(60, min(3600, int(settings_obj.scan_interval_seconds or 600)))
+                now_mono = time.monotonic()
+                last = app.extensions.get("threads_last_scan_monotonic", 0)
+                if now_mono - last < interval:
+                    return
+                app.extensions["threads_last_scan_monotonic"] = now_mono
+                from worker import process_scan
+                process_scan()
+        scheduler = BackgroundScheduler(timezone="UTC", daemon=True)
+        scheduler.add_job(scan_when_due, "interval", seconds=60, id="threads-queue-scan",
+                          max_instances=1, coalesce=True, misfire_grace_time=60)
+        scheduler.start()
+        app.extensions["threads_scheduler"] = scheduler
+        app.logger.info("Embedded Threads scheduler started (single web instance).")
+    except Exception as exc:
+        app.logger.error("Embedded Threads scheduler could not start (%s)", type(exc).__name__)
+
+start_embedded_scheduler()
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.getenv("PORT",5000)), debug=False)
