@@ -4,8 +4,17 @@
 {% for t in tasks %}<article class="review-card"><div class="panel-head"><b>#{{ t.id }} · {% if t.task_type=='publish' %}Bài đăng{% elif t.task_type=='reply' %}Bình luận / trả lời{% else %}{{ t.task_type }}{% endif %}</b><span class="status {{ 'connected' if t.status=='sent' else 'needs_connection' }}">{{ t.status }}</span></div>
 <p>{{ t.content }}</p><small>Đích: {{ t.target_text or t.target_id }} · Tạo lúc: {{ t.created_at }}</small>
 {% if t.scheduled_at %}<small>Lịch chạy: {{ t.scheduled_at }} UTC</small>{% endif %}
+{% if t.target_url %}<small><a href="{{ t.target_url }}" target="_blank" rel="noopener">Mở bài viết đích →</a></small>{% endif %}
 {% if t.sent_at %}<small>Đã thực hiện: {{ t.sent_at }}</small>{% endif %}
 {% if t.result_url %}<p><a href="{{ t.result_url }}" target="_blank" rel="noopener">Mở bài viết / bình luận trên Threads →</a></p>{% elif t.published_media_id %}<small>Threads media ID: {{ t.published_media_id }}</small>{% endif %}
 {% if t.last_error %}<small class="error">{{ t.last_error }}</small>{% endif %}
+<div class="actions">
+{% if t.status in ['needs_approval','approved','waiting_account','failed'] %}
+<form method="post" action="{{ url_for('cancel_task',task_id=t.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="secondary">Hủy tác vụ</button></form>
+{% endif %}
+{% if t.status in ['failed','waiting_account'] %}
+<form method="post" action="{{ url_for('retry_task',task_id=t.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="primary">Đưa về chờ duyệt</button></form>
+{% endif %}
+</div>
 </article>{% else %}<p class="empty">Chưa có bài viết hoặc bình luận trong lịch sử.</p>{% endfor %}
 </section>{% endblock %}
