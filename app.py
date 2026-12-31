@@ -386,7 +386,7 @@ def content():
         return redirect(url_for("content"))
     return render_template("content.html", keywords=Keyword.query.order_by(Keyword.id.desc()).all(),
                            templates=CommentTemplate.query.order_by(CommentTemplate.id.desc()).all(),
-                           accounts=ThreadsAccount.query.filter_by(status="connected").order_by(ThreadsAccount.priority).all())
+                           accounts=ThreadsAccount.query.order_by(ThreadsAccount.priority).all())
 
 @app.post("/content/task")
 @login_required
