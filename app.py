@@ -239,7 +239,7 @@ def connect_threads_account(account_id):
     from urllib.parse import urlencode
     params = urlencode({"client_id": app_id, "redirect_uri": redirect_uri,
                         "scope": scopes, "response_type": "code", "state": state})
-    return redirect("https://threads.net/oauth/authorize?" + params)
+    return redirect("https://threads.com/oauth/authorize?" + params)
 
 
 @app.get("/auth/meta/callback")
