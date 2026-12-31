@@ -2,7 +2,7 @@ import os, secrets, hmac, hashlib
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from functools import wraps
-from flask import Flask, render_template, request, redirect, url_for, flash, abort, session
+from flask import Flask, render_template, request, redirect, url_for, flash, abort, session, jsonify
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
 from flask_wtf.csrf import CSRFProtect
@@ -195,19 +195,47 @@ def accounts():
         return redirect(url_for("accounts"))
     return render_template("accounts.html", accounts=ThreadsAccount.query.order_by(ThreadsAccount.priority).all())
 
+def threads_oauth_config():
+    # Keep this exact URI identical in the authorization request, token exchange,
+    # Render environment, and Meta's Redirect Callback URLs allowlist.
+    app_id = os.getenv("THREADS_APP_ID") or os.getenv("META_APP_ID", "")
+    app_secret = os.getenv("THREADS_APP_SECRET") or os.getenv("META_APP_SECRET", "")
+    redirect_uri = (os.getenv("THREADS_REDIRECT_URI") or os.getenv("META_REDIRECT_URI")
+                    or "https://spam2-v1.onrender.com/auth/meta/callback")
+    return app_id.strip(), app_secret.strip(), redirect_uri.strip()
+
+
+@app.get("/oauth/config")
+@login_required
+def threads_oauth_config_status():
+    app_id, app_secret, redirect_uri = threads_oauth_config()
+    scopes = os.getenv("META_SCOPES", "threads_basic,threads_content_publish,threads_read_replies,threads_manage_replies")
+    return jsonify({
+        "threads_app_id_suffix": app_id[-4:] if app_id else None,
+        "app_id_configured": bool(app_id),
+        "app_secret_configured": bool(app_secret),
+        "redirect_uri": redirect_uri,
+        "required_meta_redirect_callback_url": "https://spam2-v1.onrender.com/auth/meta/callback",
+        "redirect_uri_matches_expected": redirect_uri == "https://spam2-v1.onrender.com/auth/meta/callback",
+        "scopes": scopes,
+    })
+
+
 @app.get("/accounts/<int:account_id>/connect")
 @login_required
 def connect_threads_account(account_id):
     account = db.get_or_404(ThreadsAccount, account_id)
-    app_id = os.getenv("META_APP_ID", "").strip()
-    redirect_uri = os.getenv("META_REDIRECT_URI", "https://spam2-v1.onrender.com/auth/meta/callback").strip()
-    if not app_id or not os.getenv("META_APP_SECRET", "").strip():
-        flash("Thiếu META_APP_ID hoặc META_APP_SECRET trong Environment của Render.", "error")
+    app_id, app_secret, redirect_uri = threads_oauth_config()
+    if not app_id or not app_secret:
+        flash("Thiếu Threads App ID hoặc Threads App Secret trong Environment của Render.", "error")
+        return redirect(url_for("accounts"))
+    if redirect_uri != "https://spam2-v1.onrender.com/auth/meta/callback":
+        flash("META_REDIRECT_URI trên Render chưa khớp callback chuẩn. Mở /oauth/config để kiểm tra.", "error")
         return redirect(url_for("accounts"))
     state = secrets.token_urlsafe(32)
     session["threads_oauth_state"] = state
     session["threads_oauth_account_id"] = account.id
-    scopes = os.getenv("META_SCOPES", "threads_basic,threads_content_publish,threads_read_replies,threads_manage_replies,threads_keyword_search")
+    scopes = os.getenv("META_SCOPES", "threads_basic,threads_content_publish,threads_read_replies,threads_manage_replies")
     from urllib.parse import urlencode
     params = urlencode({"client_id": app_id, "redirect_uri": redirect_uri,
                         "scope": scopes, "response_type": "code", "state": state})
@@ -220,7 +248,7 @@ def meta_oauth_callback():
     if error:
         flash("Bạn chưa cấp quyền Threads: " + error[:240], "error")
         return redirect(url_for("accounts"))
-    code = request.args.get("code", "").strip()
+    code = request.args.get("code", "").strip().removesuffix("#_")
     returned_state = request.args.get("state", "")
     expected_state = session.pop("threads_oauth_state", None)
     account_id = session.pop("threads_oauth_account_id", None)
@@ -228,9 +256,7 @@ def meta_oauth_callback():
         flash("OAuth không hợp lệ hoặc đã hết phiên. Vui lòng thử kết nối lại.", "error")
         return redirect(url_for("accounts"))
     account = db.session.get(ThreadsAccount, account_id) if account_id else None
-    app_id = os.getenv("META_APP_ID", "").strip()
-    app_secret = os.getenv("META_APP_SECRET", "").strip()
-    redirect_uri = os.getenv("META_REDIRECT_URI", "https://spam2-v1.onrender.com/auth/meta/callback").strip()
+    app_id, app_secret, redirect_uri = threads_oauth_config()
     if not account or not app_id or not app_secret:
         flash("Thiếu tài khoản hoặc cấu hình META_APP_ID/META_APP_SECRET trên Render.", "error")
         return redirect(url_for("accounts"))
@@ -242,9 +268,9 @@ def meta_oauth_callback():
         token_response.raise_for_status()
         token_data = token_response.json()
         short_token = token_data.get("access_token")
-        user_id = str(token_data.get("user_id", ""))
-        if not short_token or not user_id:
-            raise RuntimeError("Meta không trả về access token hoặc user ID.")
+        user_id = str(token_data.get("user_id") or "")
+        if not short_token:
+            raise RuntimeError("Meta không trả về access token.")
         long_response = requests.get("https://graph.threads.net/access_token",
             params={"grant_type": "th_exchange_token", "client_secret": app_secret,
                     "access_token": short_token}, timeout=20)
@@ -257,8 +283,11 @@ def meta_oauth_callback():
             params={"fields": "id,username", "access_token": access_token}, timeout=20)
         profile_response.raise_for_status()
         profile = profile_response.json()
+        resolved_user_id = str(profile.get("id") or user_id)
+        if not resolved_user_id:
+            raise RuntimeError("Meta không trả về Threads user ID trong hồ sơ.")
         account.encrypted_token = encrypt_token(access_token)
-        account.threads_user_id = str(profile.get("id") or user_id)
+        account.threads_user_id = resolved_user_id
         account.username = profile.get("username") or account.username
         account.status = "connected"
         account.last_error = ""
