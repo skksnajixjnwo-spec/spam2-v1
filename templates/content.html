@@ -3,7 +3,7 @@
 <form method="post" action="{{ url_for('create_content_task') }}" class="stack-form">
 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 <label>Loại hoạt động<select name="task_type"><option value="publish">Đăng bài mới lên tài khoản của tôi</option><option value="reply">Bình luận / trả lời bài viết đã chọn</option></select></label>
-<label>Tài khoản Threads<select name="account_id" required>{% for a in accounts %}<option value="{{ a.id }}">@{{ a.username or a.label }}</option>{% endfor %}</select></label>
+<label>Tài khoản Threads<select name="account_id" required><option value="" selected disabled>— Chọn tài khoản đã kết nối —</option>{% for a in accounts %}{% if a.status == "connected" and a.encrypted_token %}<option value="{{ a.id }}">@{{ a.username or a.label }} · Đã kết nối</option>{% else %}<option value="" disabled>@{{ a.username or a.label }} · Chưa kết nối (vào Quản lý tài khoản)</option>{% endif %}{% endfor %}</select></label>
 <label>ID bài viết/bình luận đích (chỉ dùng khi chọn trả lời)<input name="target_id" placeholder="Threads post/reply ID"></label>
 <label>Link bài viết đích (để lưu trong lịch sử, không thay thế ID)<input name="target_url" type="url" placeholder="https://www.threads.net/@.../post/..."></label>
 <label>Nội dung<textarea name="content" rows="4" maxlength="500" placeholder="Nhập nội dung đăng hoặc bình luận (tối đa 500 ký tự)..." required></textarea></label>
